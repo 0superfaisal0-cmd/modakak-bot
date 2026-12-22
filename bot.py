@@ -46,6 +46,7 @@ from telegram.ext import (Application, ContextTypes, MessageHandler, CommandHand
 
 from google import genai
 from google.genai import types, errors as genai_errors
+from queue_store import QueueStore, QueueStoreError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("modakak")
@@ -923,6 +924,7 @@ QUIZ_TYPES = {"لفظي": "verbal", "كمي": "quantitative", "تحصيلي": "t
 QUIZ_NAMES = {"verbal": "اللفظي", "quantitative": "الكمي", "tahsili": "التحصيلي", "step": "الستيب"}
 _recent_quiz: dict = defaultdict(lambda: deque(maxlen=25))   # آخر أسئلة أُرسلت لكل محادثة (منع التكرار القريب)
 LAST_QUIZ: dict = {}
+QUIZ_BY_MESSAGE: dict = {}
 EXPLAIN_TTL = 900  # الشرح متاح ١٥ دقيقة بعد آخر كويز
 EXPLAIN_WORDS = ("اشرح", "شرح", "ليش", "جاوب", "الجواب", "فهمني", "وش الجواب", "وش الاجابة", "وضح")
 
@@ -979,7 +981,7 @@ async def send_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ipath = os.path.join(BASE_DIR, image)
                 with open(ipath, "rb") as fh:
                     await context.bot.send_photo(chat_id=msg.chat_id, photo=fh)
-        await context.bot.send_poll(
+        poll_msg = await context.bot.send_poll(
             chat_id=msg.chat_id,
             question=("السؤال في الصورة ☝️ اختر الإجابة" if image else q["q"]),
             options=q["options"],
@@ -997,6 +999,14 @@ async def send_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "image": image if image and not str(image).startswith(("http://", "https://")) else None,
         "labels": q.get("labels"), "qtype": qtype, "ts": time.time(),
     }
+    quiz = LAST_QUIZ[msg.chat_id]
+    now = time.time()
+    for key, old in list(QUIZ_BY_MESSAGE.items()):
+        if now - old["ts"] > EXPLAIN_TTL:
+            QUIZ_BY_MESSAGE.pop(key, None)
+    QUIZ_BY_MESSAGE[(msg.chat_id, poll_msg.message_id)] = quiz
+    while len(QUIZ_BY_MESSAGE) > 1000:
+        QUIZ_BY_MESSAGE.pop(next(iter(QUIZ_BY_MESSAGE)))
     await context.bot.send_message(
         chat_id=msg.chat_id,
         text="تبي شرح الإجابة؟ رد على الاستفتاء بكلمة «اشرح» ✍️",
@@ -1017,7 +1027,11 @@ def is_explain_request(text: str) -> bool:
 async def explain_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """شرح آخر كويز في المحادثة - النص أو الصورة مع النص (لأسئلة الأشكال/الصور)."""
     msg = update.message
-    quiz = LAST_QUIZ.get(msg.chat_id)
+    reply = getattr(msg, "reply_to_message", None)
+    if reply and getattr(reply, "poll", None):
+        quiz = QUIZ_BY_MESSAGE.get((msg.chat_id, reply.message_id))
+    else:
+        quiz = LAST_QUIZ.get(msg.chat_id)
     if not quiz or time.time() - quiz["ts"] > EXPLAIN_TTL:
         await msg.reply_text("ما فيه كويز قريب أشرحه - اطلب كويز جديد وبعدها قل «اشرح» 🙏")
         return
@@ -1043,16 +1057,10 @@ async def explain_quiz(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "أو الصورة غير واضحة، قل ذلك صراحة ولا تتكلف شرحًا يطابق الحرف.\n\n"
         f"السؤال: {q_text}\nالخيارات:\n{opts_text}\nالإجابة الصحيحة حسب المصدر: {answer_line}"
     )
-    parts = [types.Part(text=prompt)]
-    if quiz.get("image"):
-        try:
-            ipath = os.path.join(BASE_DIR, quiz["image"])
-            with open(ipath, "rb") as fh:
-                parts.append(types.Part.from_bytes(data=fh.read(), mime_type=("image/png" if str(quiz["image"]).lower().endswith(".png") else "image/jpeg")))
-        except Exception as e:
-            log.warning("explain image failed (%s): %s", quiz["image"], str(e)[:120])
-            await msg.reply_text(f"الإجابة الصحيحة: {answer_line}\nما قدرت أحمّل صورة السؤال للشرح الحين.")
-            return
+    if quiz.get("image") and not os.path.isfile(os.path.join(BASE_DIR, quiz["image"])):
+        log.warning("explain image file not found")
+        await msg.reply_text(f"الإجابة الصحيحة: {answer_line}\nما قدرت أحمّل صورة السؤال للشرح الحين.")
+        return
     cache_key = hashlib.sha1(
         ("v" + str(EXPLAIN_CACHE_VERSION) + "|" + quiz["qtype"] + "|" + quiz["q"]
          + "|" + "|".join(opts) + "|" + str(ci) + "|" + str(quiz.get("image") or "")).encode("utf-8")
@@ -1091,35 +1099,65 @@ _q_running: set = set()
 _done: "OrderedDict" = OrderedDict()
 _backoff_until = 0.0
 _backoff_n = 0
+_busy_backoff_until = 0.0
+_busy_backoff_round = 0
 _q_event = None
 _q_loop_task = None
 _q_tasks: set = set()
+_state_lock = None
+_store = None
+_store_renew_task = None
+_app = None
+_queue_ready = False
+_explain_locks = {}
 
 
 def _ukey(item) -> str:
     return f"{item['chat_id']}:{item['uid']}"
 
 
-def queue_save():
-    try:
-        _atomic_write_json(QUEUE_FILE, {"v": 1, "items": _queue,
-                                        "done": [list(k) for k in _done]})
-    except Exception as e:
-        log.warning("queue save failed: %s", str(e)[:100])
+def _queue_status(event):
+    oldest = int(max(0, time.time() - min((i["ts"] for i in _queue), default=time.time())))
+    log.info("queue status event=%s pending=%d oldest_s=%d durable=%s ready=%s",
+             event, len(_queue), oldest, bool(_store), _queue_ready)
 
 
-def queue_load():
-    try:
-        with open(QUEUE_FILE, encoding="utf-8") as fh:
-            d = json.load(fh)
-        _queue[:] = [i for i in d.get("items", []) if isinstance(i, dict) and i.get("chat_id", 1) < 0][:QUEUE_MAX]
-        for k in d.get("done", []):
-            _done[(k[0], k[1])] = 1
-        log.info("queue restored: %d pending", len(_queue))
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.warning("queue load failed: %s", str(e)[:100])
+def _queue_fault(event):
+    global _queue_ready
+    if _queue_ready:
+        _queue_ready = False
+        _queue_status(event)
+        if _app:
+            _app.stop_running()
+    _wake()
+
+
+async def queue_save():
+    snapshot = {"v": 2, "items": _queue, "done": [list(k) for k in _done],
+                "gates": {"provider": _backoff_until, "provider_round": _backoff_n,
+                          "busy": _busy_backoff_until, "busy_round": _busy_backoff_round,
+                          "models": _model_cooldown}}
+    if _store:
+        try:
+            await _store.save(snapshot)
+        except QueueStoreError:
+            _queue_fault("durable_write_failed")
+            raise
+    else:
+        _atomic_write_json(QUEUE_FILE, snapshot)
+
+
+def queue_load(snapshot):
+    global _backoff_until, _backoff_n, _busy_backoff_until, _busy_backoff_round
+    _queue[:] = [i for i in snapshot.get("items", []) if isinstance(i, dict) and i.get("chat_id", 1) < 0]
+    for k in snapshot.get("done", []):
+        _done[(k[0], k[1])] = 1
+    gates = snapshot.get("gates", {})
+    if gates.get("provider", 0) > time.time():
+        _backoff_until, _backoff_n = gates["provider"], gates.get("provider_round", 0)
+    if gates.get("busy", 0) > time.time():
+        _busy_backoff_until, _busy_backoff_round = gates["busy"], gates.get("busy_round", 0)
+    _model_cooldown.update({k: v for k, v in gates.get("models", {}).items() if v > time.time()})
 
 
 def _wake():
@@ -1127,38 +1165,38 @@ def _wake():
         _q_event.set()
 
 
-def _finish(item):
-    try:
+async def _finish(item, outcome):
+    async with _state_lock:
+        if not _queue_ready:
+            return
         _queue.remove(item)
-    except ValueError:
-        pass
-    _done[(item["chat_id"], item["msg_id"])] = 1
-    while len(_done) > DONE_MAX:
-        _done.popitem(last=False)
-    queue_save()
+        _done[(item["chat_id"], item["msg_id"])] = 1
+        while len(_done) > DONE_MAX:
+            _done.popitem(last=False)
+        await queue_save()
+        _queue_status(outcome)
 
 
 async def enqueue_request(bot, kind, chat_id, msg, uid, text, extra=None, update_id=None):
     if chat_id > 0:
-        return    # لا خاص أبدًا
-    key = (chat_id, msg.message_id)
-    if key in _done or any(i["chat_id"] == chat_id and i["msg_id"] == msg.message_id for i in _queue):
-        return    # نسخة مكررة (إعادة تسليم بعد إعادة تشغيل)
-    if len(_queue) >= QUEUE_MAX:
-        log.error("queue full (%d): request not queued chat=%s msg=%s", QUEUE_MAX, chat_id, msg.message_id)
         return
-    item = {"kind": kind, "chat_id": chat_id, "msg_id": msg.message_id, "uid": uid, "text": text,
-            "update_id": update_id, "ts": time.time(), "tries": 0, "extra": extra or {}}
-    _queue.append(item)
-    queue_save()
-    log.info("queued kind=%s chat=%s user=%s pending=%d", kind, chat_id, uid, len(_queue))
+    async with _state_lock:
+        if not _queue_ready:
+            return
+        key = (chat_id, msg.message_id)
+        if key in _done or any((i["chat_id"], i["msg_id"]) == key for i in _queue):
+            return
+        if len(_queue) >= QUEUE_MAX:
+            _queue_status("capacity_rejected")
+            return
+        _queue.append({"kind": kind, "chat_id": chat_id, "msg_id": msg.message_id, "uid": uid, "text": text,
+                       "update_id": update_id, "ts": time.time(), "tries": 0, "extra": extra or {}})
+        await queue_save()
+        _queue_status("enqueued_" + kind)
     _wake()
 
 
-async def _send_reply(bot, item, text):
-    """يرسل الرد (مقتبسًا رسالة السائل). تقسيم للرسائل الطويلة. إعادة محاولة قصيرة عند RetryAfter/شبكة."""
-    if item["chat_id"] > 0:
-        return
+def _reply_chunks(text):
     chunks = []
     while len(text) > 4000:
         cut = text.rfind("\n", 0, 4000)
@@ -1170,33 +1208,63 @@ async def _send_reply(bot, item, text):
         text = text[cut:].lstrip()
     if text:
         chunks.append(text)
+    return chunks
+
+
+async def _send_reply(bot, item):
     from telegram import ReplyParameters
-    for n, ch in enumerate(chunks):
-        for attempt in range(3):
-            try:
-                kw = {}
-                if n == 0:
-                    kw["reply_parameters"] = ReplyParameters(message_id=item["msg_id"],
-                                                             allow_sending_without_reply=True)
-                async with _send_lock:
-                    wait = _last_send.get(item["chat_id"], 0) + SEND_GAP - time.time()
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-                    try:
-                        await bot.send_message(chat_id=item["chat_id"], text=ch, **kw)
-                    finally:
-                        _last_send[item["chat_id"]] = time.time()
-                break
-            except Exception as e:
-                ra = getattr(e, "retry_after", None)
-                log.warning("telegram send failed (%s) attempt=%d", type(e).__name__, attempt + 1)
-                if attempt == 2:
-                    return
-                await asyncio.sleep(min(float(ra), 30) if ra else 2 + 3 * attempt)
+    chunks = item["outbox"]
+    if item["chat_id"] > 0 or not _queue_ready:
+        return False
+    for idx in range(item.get("sent_chunks", 0), len(chunks)):
+        try:
+            async with _send_lock:
+                wait = _last_send.get(item["chat_id"], 0) + SEND_GAP - time.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                if not _queue_ready:
+                    return False
+                kw = {"reply_parameters": ReplyParameters(message_id=item["msg_id"], allow_sending_without_reply=True)} if idx == 0 else {}
+                try:
+                    await bot.send_message(chat_id=item["chat_id"], text=chunks[idx], **kw)
+                finally:
+                    _last_send[item["chat_id"]] = time.time()
+        except Exception as err:
+            retry = getattr(err, "retry_after", None)
+            if hasattr(retry, "total_seconds"):
+                retry = retry.total_seconds()
+            async with _state_lock:
+                retries = item.get("delivery_retries", 0)
+                item["delivery_retries"] = retries + 1
+                item["not_before"] = time.time() + max(float(retry or 0), min(15 * 2 ** min(retries, 4), 240))
+                await queue_save()
+            log.warning("queue delivery deferred class=%s", type(err).__name__)
+            _queue_status("delivery_deferred")
+            return False
+        async with _state_lock:
+            item["sent_chunks"] = idx + 1
+            await queue_save()
+    return True
 
 
 async def _explain_generate(item):
+    key = item["extra"]["cache_key"]
+    entry = _explain_locks.setdefault(key, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            return await _explain_uncached(item)
+    finally:
+        entry[1] -= 1
+        if not entry[1]:
+            _explain_locks.pop(key, None)
+
+
+async def _explain_uncached(item):
     ex = item["extra"]
+    cached = explain_cache.get(ex["cache_key"])
+    if cached:
+        return f"{ex['head']}\n\n{cached}"
     parts = [types.Part(text=ex["parts_text"])]
     if ex.get("image"):
         ipath = os.path.join(BASE_DIR, ex["image"])
@@ -1214,10 +1282,26 @@ async def _explain_generate(item):
     return f"{ex['head']}\n\n{answer}"
 
 
+def _busy_pause(now, deadline, retry_round, jitter):
+    # One pause per group of overlapping failures. Keep bounded backoff
+    # for provider overload; do not change quota or auth handling.
+    if now < deadline:
+        return deadline, retry_round
+    seconds = min(BUSY_COOLDOWN * 2 ** min(retry_round, 2), 60)
+    return now + seconds * (1 + jitter), retry_round + 1
+
+
 def _note_failure(item, cls, scope="unknown"):
     """يحدد مدة الانتظار العامة قبل أي محاولة جديدة. لا حلقة سريعة: أس تصاعدي + عشوائية + سقف."""
-    global _backoff_until, _backoff_n
+    global _backoff_until, _backoff_n, _busy_backoff_until, _busy_backoff_round
     now = time.time()
+    if cls in ("busy", "timeout"):
+        _busy_backoff_until, _busy_backoff_round = _busy_pause(
+            now, _busy_backoff_until, _busy_backoff_round, random.uniform(0, 0.2)
+        )
+        log.info("queue transient backoff %.0fs class=%s round=%d",
+                 _busy_backoff_until - now, cls, _busy_backoff_round)
+        return False
     n = _backoff_n
     _backoff_n += 1
     drop = False
@@ -1226,8 +1310,6 @@ def _note_failure(item, cls, scope="unknown"):
         base = max(min(rem), 5)
         if scope == "unknown":
             base *= 2 ** min(n, 4)      # 429 غير معروف: لا نعد بوقت ولا نضرب الحصة
-    elif cls in ("busy", "timeout"):
-        base = BUSY_COOLDOWN * 2 ** min(n, 4)
     elif cls in ("auth", "model_missing"):
         base = 900                       # إعداد/مفتاح: فحص بطيء، سجل واضح، بدون رد وبدون دوران سريع
         log.error("queue paused: %s error (check key/model config). pending=%d", cls, len(_queue))
@@ -1245,96 +1327,135 @@ def _note_failure(item, cls, scope="unknown"):
 
 
 async def _process(bot, item):
-    global _backoff_n
+    global _backoff_n, _busy_backoff_round
     key = _ukey(item)
     try:
-        try:
-            await bot.send_chat_action(chat_id=item["chat_id"], action="typing")
-        except Exception:
-            pass
-        try:
-            if item["kind"] == "chat":
-                out = await ask_gemini(key, item["text"])
-            else:
-                out = await _explain_generate(item)
-        except asyncio.CancelledError:
-            raise
-        except GeminiAllFailed as e:
-            if _note_failure(item, e.cls, getattr(e, "scope", "unknown")):
-                log.error("queue: dropping unanswerable request (class=%s) chat=%s msg=%s",
-                          e.cls, item["chat_id"], item["msg_id"])
-                _finish(item)
-            return
-        except asyncio.TimeoutError:
-            _note_failure(item, "timeout")
-            return
-        except Exception as e:
-            log.warning("queue item error %s: %s", type(e).__name__, str(e)[:100])
-            if _note_failure(item, "other"):
-                log.error("queue: dropping failing request chat=%s msg=%s", item["chat_id"], item["msg_id"])
-                _finish(item)
-            return
-        _backoff_n = 0
-        await _send_reply(bot, item, out)
-        _finish(item)
-        log.info("replied to chat %s (queued %.0fs)", item["chat_id"], time.time() - item["ts"])
+        if "outbox" not in item:
+            try:
+                await bot.send_chat_action(chat_id=item["chat_id"], action="typing")
+            except Exception:
+                pass
+            try:
+                out = await (ask_gemini(key, item["text"]) if item["kind"] == "chat" else _explain_generate(item))
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                cls, scope = (err.cls, err.scope) if isinstance(err, GeminiAllFailed) else (("timeout", "unknown") if isinstance(err, asyncio.TimeoutError) else ("other", "unknown"))
+                if _note_failure(item, cls, scope):
+                    await _finish(item, "generation_rejected")
+                else:
+                    async with _state_lock:
+                        await queue_save()
+                return
+            _backoff_n = 0
+            _busy_backoff_round = 0
+            async with _state_lock:
+                if not _queue_ready:
+                    return
+                item["outbox"] = _reply_chunks(out)
+                item["sent_chunks"] = 0
+                item["text"] = ""
+                item["extra"] = {}
+                await queue_save()
+        if await _send_reply(bot, item):
+            await _finish(item, "delivered")
+    except (QueueStoreError, OSError):
+        _queue_fault("storage_failed")
     finally:
         _q_running.discard(key)
         _wake()
 
 
 async def _queue_loop(bot):
-    while True:
-        try:
-            _q_event.clear()
+    while _queue_ready:
+        _q_event.clear()
+        async with _state_lock:
             now = time.time()
-            gate = max(_backoff_until,
+            gate = max(_backoff_until, _busy_backoff_until,
                        min(_model_cooldown.get(m, 0) for m in set(CHAT_MODELS + SMART_MODELS)))
-            if gate > now:
-                wait = min(gate - now, 30)
-            else:
-                wait = 30
-                seen = set()
-                for item in list(_queue):
-                    if len(_q_running) >= QUEUE_WORKERS:
-                        break
-                    k = _ukey(item)
-                    if k in seen:
-                        continue
-                    seen.add(k)
-                    if k in _q_running:
-                        continue
-                    nb = item.get("not_before", 0)
-                    if nb > now:
-                        wait = min(wait, nb - now)
-                        continue
-                    _q_running.add(k)
-                    t = asyncio.create_task(_process(bot, item))
-                    _q_tasks.add(t)
-                    t.add_done_callback(_q_tasks.discard)
-            try:
-                await asyncio.wait_for(_q_event.wait(), timeout=max(wait, 0.2))
-            except asyncio.TimeoutError:
-                pass
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log.error("queue loop error: %s", str(e)[:100])
-            await asyncio.sleep(5)
+            wait = 30
+            seen = set()
+            for item in list(_queue):
+                if len(_q_running) >= QUEUE_WORKERS:
+                    break
+                k = _ukey(item)
+                if k in seen:
+                    continue
+                seen.add(k)
+                if k in _q_running:
+                    continue
+                nb = max(item.get("not_before", 0), 0 if "outbox" in item else gate)
+                if nb > now:
+                    wait = min(wait, nb - now)
+                    continue
+                _q_running.add(k)
+                t = asyncio.create_task(_process(bot, item))
+                _q_tasks.add(t)
+                t.add_done_callback(_q_tasks.discard)
+        try:
+            await asyncio.wait_for(_q_event.wait(), timeout=max(wait, 0.2))
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _renew_store():
+    while _queue_ready:
+        await asyncio.sleep(_store.RENEW_SECONDS)
+        try:
+            await _store.renew()
+        except QueueStoreError:
+            _queue_fault("durable_lease_lost")
+            return
 
 
 async def _queue_start(app):
-    global _q_event, _q_loop_task, _send_lock
+    global _q_event, _q_loop_task, _send_lock, _state_lock, _app, _store, _queue_ready, _store_renew_task
     _q_event = asyncio.Event()
     _send_lock = asyncio.Lock()
+    _state_lock = asyncio.Lock()
+    _app = app
+    cfg = [os.getenv(k) for k in ("QUEUE_REDIS_REST_URL", "QUEUE_REDIS_REST_TOKEN", "QUEUE_DATA_KEY")]
+    if (any(cfg) or os.getenv("QUEUE_REQUIRE_DURABLE") == "1") and not all(cfg):
+        raise QueueStoreError("durable queue configuration incomplete")
+    if all(cfg):
+        candidate = QueueStore(*cfg)
+        try:
+            await candidate.acquire()
+            queue_load(await candidate.load() or {"items": [], "done": []})
+        except Exception:
+            try:
+                await candidate.close()
+            except QueueStoreError:
+                pass
+            raise
+        _store = candidate
+    else:
+        try:
+            with open(QUEUE_FILE, encoding="utf-8") as fh:
+                queue_load(json.load(fh))
+        except FileNotFoundError:
+            pass
+    _queue_ready = True
+    _queue_status("ready")
+    if _store:
+        _store_renew_task = asyncio.create_task(_renew_store())
     _q_loop_task = asyncio.create_task(_queue_loop(app.bot))
     _wake()
 
 
 async def _queue_stop(app):
-    for t in [_q_loop_task, *list(_q_tasks)]:
-        if t:
-            t.cancel()
+    global _queue_ready
+    _queue_ready = False
+    tasks = [t for t in [_q_loop_task, _store_renew_task, *list(_q_tasks)] if t]
+    for t in tasks:
+        t.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if _store:
+        try:
+            await _store.close()
+        except QueueStoreError:
+            log.warning("durable queue lease will expire normally")
 
 
 async def private_guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1505,18 +1626,24 @@ def start_health_server():
             up = int(time.time() - START_TS)
             return f"bot is alive, last update {ago}s ago, uptime {up}s".encode()
 
-        def do_GET(self):
-            body = self._body()
-            self.send_response(200)
+        def _response(self, include_body):
+            if self.path.split("?", 1)[0] == "/ready":
+                status, body = (200, b"ready") if _queue_ready else (503, b"not ready")
+            else:
+                status, body = 200, self._body()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if include_body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self._response(True)
 
         def do_HEAD(self):
-            body = self._body()
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
+            self._response(False)
 
         def log_message(self, *args):
             pass
@@ -1524,7 +1651,8 @@ def start_health_server():
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    log.info("health server listening on port %s", port)
+    log.info("health server listening on port %s", server.server_address[1])
+    return server
 
 
 def build_application() -> Application:
@@ -1550,7 +1678,6 @@ def main():
     QUESTION_BANK["tahsili"] = load_tahsili_bank()
     load_explain_cache()
     load_memory()
-    queue_load()
     log.info("models chat=%s smart=%s", CHAT_MODELS, SMART_MODELS)
     log.info("banks: %s", {k: len(v) for k, v in QUESTION_BANK.items()})
     start_health_server()
